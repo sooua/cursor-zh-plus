@@ -2,7 +2,8 @@ import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { CursorInstall, validateCursorRoot } from './cursorLocator';
+import { canReuseBackupPath, assertDeletableBackup } from './backupGuard';
+import { CursorInstall, getCursorPaths, validateCursorRoot } from './cursorLocator';
 import { loadWorkbenchPatchData, WorkbenchPatchRule, WorkbenchPatchRuntimePolicy } from './patchMap';
 import { createScopedProgress, ProgressCallback, reportProgress, toPercent, yieldToEventLoop } from './progress';
 import { assertBraceBalanceUnchanged, measureBraceBalance } from './braceBalance';
@@ -193,7 +194,20 @@ export async function applyWorkbenchPatch(root: string, context: vscode.Extensio
   }
 
   if (before.sourceHits === 0 && before.targetHits === 0) {
-    throw new Error('当前 workbench 文件中没有命中可补丁的英文源文案，也没有命中已补丁中文文案。请确认 Cursor 版本是否已变化。');
+    await reportProgress(progress, {
+      message: '没有可写入的界面规则',
+      percent: 100,
+      current: before.totalRules,
+      total: before.totalRules
+    });
+    return {
+      changed: false,
+      backupPath: before.backupPath,
+      appliedRuleIds: [],
+      appliedOccurrences: 0,
+      before,
+      after: before
+    };
   }
 
   const rules = patchData.rules;
@@ -504,9 +518,11 @@ async function unapplyPatchFromTarget(
   };
 }
 
-export async function deleteWorkbenchBackup(backupPath: string, progress?: ProgressCallback): Promise<void> {
+export async function deleteWorkbenchBackup(backupPath: string, cursorRoot: string, progress?: ProgressCallback): Promise<void> {
   await reportProgress(progress, { message: '准备删除备份文件', percent: 0 });
-  
+  const paths = getCursorPaths(cursorRoot);
+  assertDeletableBackup(backupPath, [path.dirname(paths.workbenchPath), path.dirname(paths.glassWorkbenchPath)]);
+
   try {
     await fs.unlink(backupPath);
     await reportProgress(progress, { message: '备份文件已删除', percent: 100 });
@@ -1064,8 +1080,14 @@ async function ensureBackup(
   context: vscode.ExtensionContext
 ): Promise<string> {
   const metadata = getPatchMetadata(context);
-  const existingBackupPath = getMetadataTargetRecord(metadata, target.id)?.backupPath
+  const recordedBackupPath = getMetadataTargetRecord(metadata, target.id)?.backupPath
     ?? (target.id === 'desktop' ? metadata?.backupPath : undefined);
+  const existingBackupPath = canReuseBackupPath(
+    metadata?.cursorRoot,
+    recordedBackupPath,
+    install.root,
+    path.dirname(target.filePath)
+  );
 
   if (existingBackupPath && await fileExists(existingBackupPath)) {
     return existingBackupPath;

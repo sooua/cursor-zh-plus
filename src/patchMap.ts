@@ -1,3 +1,4 @@
+import { existsSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { assertPatchRuleBraceBalance } from './braceBalance';
@@ -33,9 +34,17 @@ export interface WorkbenchPatchData {
   readonly rules: readonly WorkbenchPatchRule[];
 }
 
-const patchDataPath = path.join(__dirname, '..', 'data', 'workbench-patches.json');
-const runtimePolicyPath = path.join(__dirname, '..', 'data', 'workbench-patch-runtime-policy.json');
-const nlsMessagePatchDataPath = path.join(__dirname, '..', 'data', 'nls-message-patches.json');
+const patchDataPath = resolveDataFile('workbench-patches.json');
+const runtimePolicyPath = resolveDataFile('workbench-patch-runtime-policy.json');
+const nlsMessagePatchDataPath = resolveDataFile('nls-message-patches.json');
+
+function resolveDataFile(name: string): string {
+  const candidates = [
+    path.join(__dirname, '..', 'data', name),
+    path.join(__dirname, '..', '..', 'data', name)
+  ];
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[0];
+}
 
 let cachedPatchData: WorkbenchPatchData | undefined;
 let loadingPatchData: Promise<WorkbenchPatchData> | undefined;

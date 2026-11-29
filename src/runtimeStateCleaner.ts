@@ -2,7 +2,6 @@ import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { listCursorProcesses } from './cursorProcessManager';
 import { ProgressCallback, reportProgress } from './progress';
 
 export const runtimeStateFileName = 'state.vscdb';
@@ -149,8 +148,22 @@ export async function scanRuntimeState(progress?: ProgressCallback): Promise<Run
   };
 }
 
-export async function cleanRuntimeState(cursorRoot: string, progress?: ProgressCallback): Promise<RuntimeStateCleanResult> {
-  const filePath = resolveRuntimeStatePath();
+export interface RuntimeCleanOptions {
+  readonly databaseLocked?: boolean;
+  readonly filePath?: string;
+  readonly runningProcessIds?: readonly number[];
+}
+
+export const runtimeDatabaseLockedMessage = 'Cursor 正在运行，未改动界面缓存。请使用「重启 Cursor」。';
+
+// 扩展运行在 Cursor 里时，state.vscdb 正被当前进程打开。这时写入会和正在使用的库抢同一份数据。
+export function shouldLeaveRuntimeDatabaseUntouched(host: { readonly electron: boolean; readonly targetRunning: boolean }): boolean {
+  return host.electron || host.targetRunning;
+}
+
+export async function cleanRuntimeState(cursorRoot: string, progress?: ProgressCallback, options?: RuntimeCleanOptions): Promise<RuntimeStateCleanResult> {
+  void cursorRoot;
+  const filePath = options?.filePath ?? resolveRuntimeStatePath();
   await reportProgress(progress, { message: '准备清理运行时状态库', percent: 0 });
 
   if (!(await fileExists(filePath))) {
@@ -170,7 +183,7 @@ export async function cleanRuntimeState(cursorRoot: string, progress?: ProgressC
   }
 
   const matches = await findRuntimeStateMatches(filePath, progress);
-  const runningProcesses = await listCursorProcesses(cursorRoot);
+  const runningProcessIds = options?.runningProcessIds ?? [];
   if (matches.length === 0) {
     await reportProgress(progress, { message: '没有需要清理的运行时 UI 缓存', percent: 100, current: 0, total: 1 });
     return {
@@ -182,8 +195,24 @@ export async function cleanRuntimeState(cursorRoot: string, progress?: ProgressC
       deletedRecords: 0,
       matchedNeedles: [],
       matchedKeys: [],
-      runningProcessIds: runningProcesses.map(process => process.id),
+      runningProcessIds,
       message: '未发现需要清理的运行时 UI 文本缓存。'
+    };
+  }
+
+  if (options?.databaseLocked) {
+    await reportProgress(progress, { message: runtimeDatabaseLockedMessage, percent: 100, current: 0, total: matches.length });
+    return {
+      state: 'cursor-running',
+      filePath,
+      changed: false,
+      matchedRecords: matches.length,
+      cleanedFields: [],
+      deletedRecords: 0,
+      matchedNeedles: unique(matches.flatMap(match => match.needles)),
+      matchedKeys: unique(matches.map(match => match.key)),
+      runningProcessIds,
+      message: runtimeDatabaseLockedMessage
     };
   }
 
@@ -231,7 +260,7 @@ export async function cleanRuntimeState(cursorRoot: string, progress?: ProgressC
       deletedRecords,
       matchedNeedles: unique(matches.flatMap(match => match.needles)),
       matchedKeys: unique(matches.map(match => match.key)),
-      runningProcessIds: runningProcesses.map(process => process.id),
+      runningProcessIds,
       message: '发现命中项，但没有可安全删除的 UI 缓存字段。'
     };
   }
@@ -249,8 +278,8 @@ export async function cleanRuntimeState(cursorRoot: string, progress?: ProgressC
     deletedRecords,
     matchedNeedles: unique(matches.flatMap(match => match.needles)),
     matchedKeys: unique(matches.map(match => match.key)),
-    runningProcessIds: runningProcesses.map(process => process.id),
-    message: runningProcesses.length > 0
+    runningProcessIds,
+    message: runningProcessIds.length > 0
       ? '已清理持久化 UI 文本缓存；Cursor 正在运行，当前窗口可能需要重载或重启后完全生效。'
       : '已删除持久化 UI 文本缓存，下次启动 Cursor 会从已补丁的默认配置重新生成。'
   };
