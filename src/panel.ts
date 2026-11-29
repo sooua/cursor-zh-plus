@@ -1,16 +1,20 @@
 import * as vscode from 'vscode';
-import { launchCursorRestartHelper, shutdownCursorProcesses } from './cursorProcessManager';
+import { describeApplyOutcome, unmatchedVersionMessage } from './applyOutcome';
+import { pathsEqual } from './backupGuard';
+import { listCursorProcesses, launchCursorRestartHelper, shutdownCursorProcesses } from './cursorProcessManager';
 import { CursorInstall, locateCursorInstall, validateCursorRoot } from './cursorLocator';
-import { ManagerViewState, renderManagerView } from './managerView';
+import { chooseManagerPaint, getManagerPhase, ManagerViewState, progressViewModel, renderManagerView } from './managerView';
 import { applyNlsMessagePatch, deleteNlsMessageBackup, NlsMessagePatchScanResult, restoreNlsMessageBackup, scanNlsMessagePatch, unapplyNlsMessagePatch } from './nlsMessagePatcher';
+import { OperationLock } from './operationLock';
 import { createScopedProgress, ProgressCallback, reportProgress } from './progress';
-import { cleanLanguagePackCache, cleanRuntimeState, RuntimeStateScanResult, scanRuntimeState } from './runtimeStateCleaner';
+import { extensionProcessStartedAt, isRestartStillPending, pendingRestartKey, PendingRestart } from './restartPending';
+import { cleanLanguagePackCache, cleanRuntimeState, RuntimeStateCleanResult, RuntimeStateScanResult, runtimeDatabaseLockedMessage, scanRuntimeState, shouldLeaveRuntimeDatabaseUntouched } from './runtimeStateCleaner';
 import { applyWorkbenchPatch, deleteWorkbenchBackup, PatchScanResult, restoreWorkbenchBackup, scanWorkbenchPatch, unapplyWorkbenchPatch } from './workbenchPatcher';
 
 type ManagerState = ManagerViewState;
 
 interface WebviewMessage {
-  readonly command: 'autoLocate' | 'chooseRoot' | 'rescan' | 'applyPatch' | 'cleanRuntimeState' | 'unapplyPatch' | 'restoreWorkbenchBackup' | 'restoreNlsBackup' | 'deleteWorkbenchBackup' | 'deleteNlsBackup' | 'shutdownCursor' | 'restartCursor';
+  readonly command: 'autoLocate' | 'chooseRoot' | 'rescan' | 'applyPatch' | 'cleanRuntimeState' | 'unapplyPatch' | 'restoreWorkbenchBackup' | 'restoreNlsBackup' | 'deleteWorkbenchBackup' | 'deleteNlsBackup' | 'shutdownCursor' | 'restartCursor' | 'ready';
   readonly backupPath?: string;
 }
 
@@ -18,8 +22,14 @@ export class ManagerPanel {
   public static current?: ManagerPanel;
 
   private readonly logs: string[] = [];
+  private readonly operationLock = new OperationLock();
   private state: ManagerState = { logs: this.logs };
   private disposed = false;
+  private renderedPhase?: string;
+  private webviewReady = false;
+  private progressDirty = false;
+  private lastProgressPaint = 0;
+  private progressTimer?: ReturnType<typeof setTimeout>;
 
   private constructor(
     private readonly panel: vscode.WebviewPanel,
@@ -49,27 +59,54 @@ export class ManagerPanel {
 
   private dispose(): void {
     this.disposed = true;
+    if (this.progressTimer) {
+      clearTimeout(this.progressTimer);
+    }
     ManagerPanel.current = undefined;
   }
 
   private async runOperation<T>(operation: string, task: (progress: ProgressCallback) => Promise<T>): Promise<T | undefined> {
-    if (this.state.progress) {
-      this.log(`已有操作正在进行：${this.state.progress.operation}`);
+    return this.runLocked(operation, false, async progress => {
+      await reportProgress(progress, { message: '准备开始', percent: 0 });
+      return task(progress);
+    });
+  }
+
+  private async runConfirmed<T>(operation: string, confirm: () => Promise<boolean>, task: (progress: ProgressCallback) => Promise<T>): Promise<T | undefined> {
+    return this.runLocked(operation, true, async progress => {
+      this.updateState({ progress: { operation, message: '等待确认', percent: 0 } });
+      this.publish();
+      if (!await confirm()) {
+        return undefined;
+      }
+      await reportProgress(progress, { message: '准备开始', percent: 0 });
+      return task(progress);
+    });
+  }
+
+  private async runLocked<T>(operation: string, confirmed: boolean, task: (progress: ProgressCallback) => Promise<T | undefined>): Promise<T | undefined> {
+    if (!this.operationLock.tryAcquire(operation)) {
+      this.log(`已有操作正在进行：${this.operationLock.active}`);
+      if (confirmed) {
+        void vscode.window.showWarningMessage(`请等待「${this.operationLock.active}」结束。`);
+      }
       this.render();
       return undefined;
     }
 
     const progress: ProgressCallback = update => {
       this.updateState({ progress: { ...update, operation } });
-      this.render();
+      this.publish();
     };
 
     try {
-      await reportProgress(progress, { message: '准备开始', percent: 0 });
+      this.updateState({ progress: { operation, message: '准备开始', percent: 0 } });
+      this.publish();
       return await task(progress);
     } finally {
+      this.operationLock.release();
       this.updateState({ progress: undefined });
-      this.render();
+      this.publish();
     }
   }
 
@@ -120,6 +157,13 @@ export class ManagerPanel {
         case 'restartCursor':
           await this.restartCursor();
           break;
+        case 'ready':
+          this.webviewReady = true;
+          if (this.progressDirty || this.state.progress) {
+            this.progressDirty = false;
+            this.postProgress();
+          }
+          break;
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -157,7 +201,7 @@ export class ManagerPanel {
     const result = await locateCursorInstall(configuredRoot, createScopedProgress(progress, 0, 70, '识别安装目录'));
 
     if (!result.install) {
-      this.updateState({ cursorRoot: undefined, install: undefined, patch: undefined, nlsPatch: undefined });
+      this.updateState({ cursorRoot: undefined, install: undefined, patch: undefined, nlsPatch: undefined, runtimeState: undefined, restartPending: false });
       this.log(`自动识别失败，已检查 ${result.candidates.length} 个候选路径。`);
       await reportProgress(progress, {
         message: `自动识别失败，已检查 ${result.candidates.length} 个候选路径`,
@@ -176,24 +220,24 @@ export class ManagerPanel {
   }
 
   private async chooseRoot(): Promise<void> {
-    const selected = await vscode.window.showOpenDialog({
-      canSelectFiles: false,
-      canSelectFolders: true,
-      canSelectMany: false,
-      openLabel: '选择 Cursor 安装目录'
-    });
-
-    const folder = selected?.[0]?.fsPath;
-    if (!folder) {
-      return;
-    }
-
     await this.runOperation('手动选择 Cursor 路径', async progress => {
+      const selected = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        openLabel: '选择 Cursor 安装目录'
+      });
+
+      const folder = selected?.[0]?.fsPath;
+      if (!folder) {
+        return;
+      }
+
       const install = await validateCursorRoot(folder, '手动选择', createScopedProgress(progress, 0, 35, '校验安装目录'));
       if (!install.valid) {
         this.log(`目录校验失败: ${install.problems.join('；')}`);
         void vscode.window.showErrorMessage('所选目录不是有效的 Cursor 安装根目录。');
-        this.updateState({ cursorRoot: folder, install, patch: undefined, nlsPatch: undefined });
+        this.updateState({ cursorRoot: folder, install, patch: undefined, nlsPatch: undefined, runtimeState: undefined, restartPending: false });
         await reportProgress(progress, { message: '目录校验失败', percent: 100, current: 0, total: 1 });
         return;
       }
@@ -207,7 +251,7 @@ export class ManagerPanel {
   }
 
   private async applyPatch(): Promise<void> {
-    await this.runOperation('应用补丁', async progress => {
+    await this.runOperation('应用汉化', async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
@@ -219,14 +263,27 @@ export class ManagerPanel {
       }
 
       const result = await applyWorkbenchPatch(install.root, this.context, createScopedProgress(progress, 0, 58, 'Workbench 补丁'));
+      if (result.changed) {
+        await this.markRestartPending(install.root);
+      }
       const nlsResult = await applyNlsMessagePatch(install.root, this.context, createScopedProgress(progress, 58, 92, 'NLS 消息表补丁'));
       const runtimeState = await scanRuntimeState(createScopedProgress(progress, 92, 100, '扫描运行时状态库'));
+      const changed = result.changed || nlsResult.changed;
+      if (changed) {
+        await this.markRestartPending(install.root);
+      }
       this.updateState({
         patch: result.after,
         nlsPatch: nlsResult.after,
         runtimeState,
-        restartPending: this.state.restartPending || result.changed || nlsResult.changed
+        restartPending: changed || this.state.restartPending
       });
+      if (describeApplyOutcome(
+        { changed: result.changed, sourceHits: result.before.sourceHits, targetHits: result.before.targetHits },
+        { changed: nlsResult.changed, sourceHits: nlsResult.before.sourceHits, targetHits: nlsResult.before.targetHits }
+      ) === 'unmatched') {
+        throw new Error(unmatchedVersionMessage);
+      }
       this.log(`Cursor 根目录: ${result.after.cursorRoot}`);
       this.log(`Workbench 文件: ${result.after.filePath}`);
       this.log(`NLS 消息表: ${nlsResult.after.filePath}`);
@@ -239,22 +296,44 @@ export class ManagerPanel {
         ? `NLS 消息表补丁已应用，备份: ${nlsResult.backupPath}`
         : `NLS 消息表补丁未写入：英文源 ${nlsResult.before.sourceHits} 处，已翻译 ${nlsResult.before.targetHits} 处。`);
       this.log(runtimeState.state === 'dirty'
-        ? '运行时 UI 状态仍有缓存：请点击「一键重启并清理 Cursor」。'
+        ? '界面缓存仍有英文残留，点「重启 Cursor」后会清理并生效。'
         : `运行时 UI 状态：${runtimeState.message}`);
     });
   }
 
   private async cleanRuntimeState(): Promise<void> {
-    await this.runOperation('清理运行时 UI 状态', async progress => {
+    await this.runOperation('清理界面缓存', async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
       }
 
-      const result = await cleanRuntimeState(install.root, createScopedProgress(progress, 0, 82, '清理运行时 UI 状态'));
-      const languagePackCache = result.state === 'cursor-running'
-        ? undefined
-        : await cleanLanguagePackCache(createScopedProgress(progress, 82, 96, '重建语言包缓存'));
+      let targetRunning = false;
+      if (process.platform === 'win32') {
+        try {
+          targetRunning = (await listCursorProcesses(install.root)).length > 0;
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.startsWith('未找到 Cursor.exe')) {
+            throw error;
+          }
+        }
+      }
+
+      const result = await cleanRuntimeState(install.root, createScopedProgress(progress, 0, 82, '清理界面缓存'), {
+        databaseLocked: shouldLeaveRuntimeDatabaseUntouched({
+          electron: Boolean(process.versions.electron),
+          targetRunning
+        }),
+        runningProcessIds: []
+      });
+      if (result.state === 'cursor-running') {
+        this.updateState({ runtimeState: runtimeScanFromClean(result) });
+        this.log(result.message);
+        void vscode.window.showWarningMessage(result.message);
+        return;
+      }
+
+      const languagePackCache = await cleanLanguagePackCache(createScopedProgress(progress, 82, 96, '重建语言包缓存'));
       const runtimeState = await scanRuntimeState(createScopedProgress(progress, 96, 100, '复扫运行时状态库'));
       this.updateState({ runtimeState });
       this.log(formatRuntimeCleanLog(result));
@@ -268,7 +347,7 @@ export class ManagerPanel {
   }
 
   private async unapplyPatch(): Promise<void> {
-    await this.runOperation('卸载补丁', async progress => {
+    await this.runOperation('卸载汉化', async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
@@ -276,6 +355,9 @@ export class ManagerPanel {
 
       const result = await unapplyWorkbenchPatch(install.root, this.context, createScopedProgress(progress, 0, 62, 'Workbench 补丁'));
       const nlsResult = await unapplyNlsMessagePatch(install.root, this.context, createScopedProgress(progress, 62, 100, 'NLS 消息表补丁'));
+      if (result.changed || nlsResult.changed) {
+        await this.markRestartPending(install.root);
+      }
       this.updateState({
         patch: result.after,
         nlsPatch: nlsResult.after,
@@ -305,6 +387,7 @@ export class ManagerPanel {
       }
 
       const result = await restoreWorkbenchBackup(install.root, this.context, selectedBackupPath, progress);
+      await this.markRestartPending(install.root);
       this.updateState({ patch: result.after, restartPending: true });
       this.log(`Workbench 已从备份恢复: ${result.backupPath}`);
       this.log(`Workbench 恢复前快照: ${result.safetyBackupPath}`);
@@ -324,6 +407,7 @@ export class ManagerPanel {
       }
 
       const result = await restoreNlsMessageBackup(install.root, this.context, selectedBackupPath, progress);
+      await this.markRestartPending(install.root);
       this.updateState({ nlsPatch: result.after, restartPending: true });
       this.log(`NLS 消息表已从备份恢复: ${result.backupPath}`);
       this.log(`NLS 消息表恢复前快照: ${result.safetyBackupPath}`);
@@ -331,64 +415,50 @@ export class ManagerPanel {
   }
 
   private async deleteWorkbenchBackup(backupPath?: string): Promise<void> {
-    if (!backupPath || !await confirmDeleteBackup(backupPath)) {
+    if (!backupPath) {
       return;
     }
 
-    await this.runOperation('删除 Workbench 备份', async progress => {
+    await this.runConfirmed('删除界面文本备份', () => confirmDeleteBackup(backupPath), async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
       }
 
-      if (!backupPath) {
-        throw new Error('未指定要删除的备份文件。');
-      }
-
-      await deleteWorkbenchBackup(backupPath, progress);
-      
-      // 重新扫描以更新备份列表
+      await deleteWorkbenchBackup(backupPath, install.root, progress);
       const patch = await scanWorkbenchPatch(install.root, this.context, progress);
       this.updateState({ patch });
-      this.log(`Workbench 备份已删除: ${backupPath}`);
+      this.log(`界面文本备份已删除: ${backupPath}`);
     });
   }
 
   private async deleteNlsBackup(backupPath?: string): Promise<void> {
-    if (!backupPath || !await confirmDeleteBackup(backupPath)) {
+    if (!backupPath) {
       return;
     }
 
-    await this.runOperation('删除 NLS 消息表备份', async progress => {
+    await this.runConfirmed('删除消息表备份', () => confirmDeleteBackup(backupPath), async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
       }
 
-      if (!backupPath) {
-        throw new Error('未指定要删除的备份文件。');
-      }
-
-      await deleteNlsMessageBackup(backupPath, progress);
-      
-      // 重新扫描以更新备份列表
+      await deleteNlsMessageBackup(backupPath, install.root, progress);
       const nlsPatch = await scanNlsMessagePatch(install.root, this.context, progress);
       this.updateState({ nlsPatch });
-      this.log(`NLS 消息表备份已删除: ${backupPath}`);
+      this.log(`消息表备份已删除: ${backupPath}`);
     });
   }
 
   private async shutdownCursor(): Promise<void> {
-    const confirmed = await vscode.window.showWarningMessage(
-      '将关闭当前识别到的 Cursor 安装对应的所有 Cursor.exe 进程。未保存的编辑器内容可能丢失，请先保存重要内容。',
-      { modal: true },
-      '强制关闭 Cursor'
-    );
-    if (confirmed !== '强制关闭 Cursor') {
-      return;
-    }
-
-    await this.runOperation('强制关闭 Cursor', async progress => {
+    await this.runConfirmed('强制关闭 Cursor', async () => {
+      const confirmed = await vscode.window.showWarningMessage(
+        '将关闭当前识别到的 Cursor 安装对应的所有 Cursor.exe 进程。未保存的编辑器内容可能丢失，请先保存重要内容。',
+        { modal: true },
+        '强制关闭 Cursor'
+      );
+      return confirmed === '强制关闭 Cursor';
+    }, async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
@@ -403,16 +473,14 @@ export class ManagerPanel {
   }
 
   private async restartCursor(): Promise<void> {
-    const confirmed = await vscode.window.showWarningMessage(
-      '将启动独立助手接管后续操作：关闭当前 Cursor、清理 state.vscdb 运行时 UI 缓存、重建 zh-cn 语言包合成缓存，然后重新启动 Cursor。未保存内容可能丢失，请先保存重要内容。',
-      { modal: true },
-      '重启并清理 Cursor'
-    );
-    if (confirmed !== '重启并清理 Cursor') {
-      return;
-    }
-
-    await this.runOperation('重启并清理 Cursor', async progress => {
+    await this.runConfirmed('重启 Cursor', async () => {
+      const confirmed = await vscode.window.showWarningMessage(
+        '将启动独立助手接管后续操作：关闭当前 Cursor、清理 state.vscdb 运行时 UI 缓存、重建 zh-cn 语言包合成缓存，然后重新启动 Cursor。未保存内容可能丢失，请先保存重要内容。',
+        { modal: true },
+        '重启并清理 Cursor'
+      );
+      return confirmed === '重启并清理 Cursor';
+    }, async progress => {
       const install = this.state.install;
       if (!install?.valid) {
         throw new Error('请先识别或选择有效的 Cursor 安装目录。');
@@ -456,12 +524,14 @@ export class ManagerPanel {
       }
     }
 
+    const restartPending = install.valid ? await this.syncRestartPending(install.root) : false;
     this.updateState({
       cursorRoot: install.root,
       install,
       patch,
       nlsPatch,
-      runtimeState
+      runtimeState,
+      restartPending
     });
     await reportProgress(progress, {
       message: install.valid ? '安装数据加载完成' : '安装目录无效',
@@ -477,12 +547,79 @@ export class ManagerPanel {
     this.logs.splice(80);
   }
 
+  private async markRestartPending(cursorRoot: string): Promise<void> {
+    const record: PendingRestart = { cursorRoot, since: new Date().toISOString() };
+    await this.context.globalState.update(pendingRestartKey, record);
+    this.updateState({ restartPending: true });
+  }
+
+  private async syncRestartPending(cursorRoot: string): Promise<boolean> {
+    const record = this.context.globalState.get<PendingRestart>(pendingRestartKey);
+    const pending = isRestartStillPending(record, cursorRoot, extensionProcessStartedAt());
+    if (record && pathsEqual(record.cursorRoot, cursorRoot) && !pending) {
+      await this.context.globalState.update(pendingRestartKey, undefined);
+    }
+    return pending;
+  }
+
   private render(): void {
     if (this.disposed) {
       return;
     }
 
+    if (this.progressTimer) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = undefined;
+    }
+    this.webviewReady = false;
+    this.renderedPhase = getManagerPhase(this.state);
+    this.lastProgressPaint = 0;
     this.panel.webview.html = renderManagerView(this.state, this.panel.webview.cspSource);
+  }
+
+  private publish(): void {
+    if (this.disposed) {
+      return;
+    }
+
+    const phase = getManagerPhase(this.state);
+    const paint = chooseManagerPaint(this.renderedPhase, phase, this.webviewReady);
+    if (paint === 'render') {
+      this.render();
+      return;
+    }
+    if (paint === 'defer') {
+      this.progressDirty = true;
+      return;
+    }
+    this.scheduleProgress();
+  }
+
+  private scheduleProgress(): void {
+    const percent = this.state.progress?.percent ?? 0;
+    const now = Date.now();
+    if (percent < 100 && this.lastProgressPaint > 0 && now - this.lastProgressPaint < 200) {
+      if (!this.progressTimer) {
+        this.progressTimer = setTimeout(() => {
+          this.progressTimer = undefined;
+          this.lastProgressPaint = Date.now();
+          this.postProgress();
+        }, 200);
+      }
+      return;
+    }
+
+    this.lastProgressPaint = now;
+    this.postProgress();
+  }
+
+  private postProgress(): void {
+    if (!this.state.progress || !this.webviewReady || this.disposed) {
+      return;
+    }
+
+    const view = progressViewModel(this.state.progress);
+    void this.panel.webview.postMessage({ type: 'progress', busy: true, ...view });
   }
 }
 
@@ -500,9 +637,26 @@ async function saveCursorRoot(root: string): Promise<void> {
 }
 
 function formatRuntimeCleanLog(result: Awaited<ReturnType<typeof cleanRuntimeState>>): string {
+  if (result.state === 'cursor-running') {
+    return result.message;
+  }
+
   if (result.changed) {
-    return `运行时 UI 状态已清理：字段 ${result.cleanedFields.length} 个，删除记录 ${result.deletedRecords} 条。${result.runningProcessIds.length > 0 ? `Cursor 正在运行，进程 ${result.runningProcessIds.join(', ')}。` : ''}`;
+    return `运行时 UI 状态已清理：字段 ${result.cleanedFields.length} 个，删除记录 ${result.deletedRecords} 条。`;
   }
 
   return `运行时 UI 状态未写入：${result.message}`;
+}
+
+function runtimeScanFromClean(result: RuntimeStateCleanResult): RuntimeStateScanResult {
+  return {
+    state: result.state === 'not-found' ? 'not-found' : result.state,
+    filePath: result.filePath,
+    exists: result.state !== 'not-found',
+    matchedRecords: result.matchedRecords,
+    matchedFields: 0,
+    matchedNeedles: result.matchedNeedles,
+    matchedKeys: result.matchedKeys,
+    message: result.message || runtimeDatabaseLockedMessage
+  };
 }

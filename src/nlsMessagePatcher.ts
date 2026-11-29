@@ -2,7 +2,8 @@ import * as crypto from 'crypto';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { CursorInstall, validateCursorRoot } from './cursorLocator';
+import { assertDeletableBackup, canReuseBackupPath } from './backupGuard';
+import { CursorInstall, getCursorPaths, validateCursorRoot } from './cursorLocator';
 import { loadNlsMessagePatchRules, NlsMessagePatchRule } from './patchMap';
 import { createScopedProgress, ProgressCallback, reportProgress, toPercent, yieldToEventLoop } from './progress';
 import { looksTranslated, PatchBackupInfo, PatchBackupKind, PatchBackupStatus, PatchRuleStatus, PatchState } from './workbenchPatcher';
@@ -284,9 +285,11 @@ export async function unapplyNlsMessagePatch(root: string, context: vscode.Exten
   };
 }
 
-export async function deleteNlsMessageBackup(backupPath: string, progress?: ProgressCallback): Promise<void> {
+export async function deleteNlsMessageBackup(backupPath: string, cursorRoot: string, progress?: ProgressCallback): Promise<void> {
   await reportProgress(progress, { message: '准备删除 NLS 备份文件', percent: 0 });
-  
+  const installPaths = getCursorPaths(cursorRoot);
+  assertDeletableBackup(backupPath, [path.dirname(installPaths.nlsMessagesPath)]);
+
   try {
     await fs.unlink(backupPath);
     await reportProgress(progress, { message: 'NLS 备份文件已删除', percent: 100 });
@@ -463,8 +466,14 @@ function locationKey(value: Pick<NlsMessageLocation, 'module' | 'key'>): string 
 
 async function ensureBackup(install: CursorInstall, content: string, context: vscode.ExtensionContext): Promise<string> {
   const metadata = getNlsMessagePatchMetadata(context);
-  if (metadata?.backupPath && await fileExists(metadata.backupPath)) {
-    return metadata.backupPath;
+  const existingBackupPath = canReuseBackupPath(
+    metadata?.cursorRoot,
+    metadata?.backupPath,
+    install.root,
+    path.dirname(install.nlsMessagesPath)
+  );
+  if (existingBackupPath && await fileExists(existingBackupPath)) {
+    return existingBackupPath;
   }
 
   const backupPath = backupPathFor(install, looksTranslated(content) ? 'before-apply' : 'bak');

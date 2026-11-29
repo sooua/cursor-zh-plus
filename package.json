@@ -50,7 +50,7 @@
         "cursorZhCn.cursorRoot": {
           "type": "string",
           "default": "",
-          "description": "Cursor 安装根目录，例如 D:cursor。留空时自动识别。"
+          "description": "Cursor 安装根目录，例如 D:\\cursor。留空时自动识别。"
         },
         "cursorZhCn.enableWorkbenchPatch": {
           "type": "boolean",
@@ -70,7 +70,8 @@
     "scan:patch-sources": "node ./scripts/extract-workbench-patch-sources.mjs",
     "package": "npm run version:sync && vsce package",
     "release:build": "npm run version:sync && npm run compile && node ./scripts/build-release-assets.mjs",
-    "build": "npm run version:sync && npm run extract && npm run compile"
+    "build": "npm run version:sync && npm run extract && npm run compile",
+    "test": "tsc -p tsconfig.test.json && node --require ./test/register-vscode-mock.cjs --test --test-concurrency=1 out-test/test/*.test.js"
   },
   "devDependencies": {
     "@types/node": "^25.9.0",

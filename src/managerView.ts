@@ -15,7 +15,7 @@ export interface ManagerViewState {
   readonly logs: readonly string[];
 }
 
-type Phase = 'busy' | 'unlocated' | 'invalid' | 'unscanned' | 'ready' | 'partial' | 'needs-restart' | 'applied';
+type Phase = 'busy' | 'unlocated' | 'invalid' | 'unscanned' | 'ready' | 'partial' | 'needs-restart' | 'applied' | 'unsupported' | 'gap';
 type Tone = 'ok' | 'warn' | 'idle' | 'busy';
 
 interface Action {
@@ -40,7 +40,7 @@ const patchStateText: Record<PatchState, string> = {
 
 export function renderManagerView(state: ManagerViewState, cspSource: string): string {
   const nonce = getNonce();
-  const phase = getPhase(state);
+  const phase = getManagerPhase(state);
   const hero = getHero(phase, state);
   const busy = Boolean(state.progress);
   const disabled = busy ? ' disabled' : '';
@@ -57,16 +57,13 @@ export function renderManagerView(state: ManagerViewState, cspSource: string): s
 </head>
 <body>
   <main class="shell" data-phase="${phase}" data-testid="manager" aria-busy="${busy}">
-    <header class="top">
-      <h1>Cursor 中文汉化</h1>
-      ${state.install?.version ? `<span class="chip" data-testid="cursor-version">Cursor ${escapeHtml(state.install.version)}</span>` : ''}
-    </header>
+    ${state.install?.version ? `<header class="top"><span class="chip" data-testid="cursor-version">Cursor ${escapeHtml(state.install.version)}</span></header>` : ''}
 
     <section class="hero" data-tone="${hero.tone}" data-testid="hero" aria-labelledby="hero-title">
       <span class="mark" aria-hidden="true"></span>
       <div class="hero-body">
         <h2 id="hero-title">${escapeHtml(hero.title)}</h2>
-        ${hero.note ? `<p class="note" aria-live="polite">${escapeHtml(hero.note)}</p>` : ''}
+        ${hero.note ? `<p class="note" data-testid="hero-note" aria-live="polite">${escapeHtml(hero.note)}</p>` : ''}
         ${phase === 'invalid' ? renderProblems(state.install?.problems ?? []) : ''}
         ${state.progress ? renderProgress(state.progress.percent) : ''}
         ${hero.primary || hero.secondary ? `<div class="row">
@@ -101,14 +98,12 @@ export function renderManagerView(state: ManagerViewState, cspSource: string): s
       </div>
     </details>` : ''}
 
-    <details class="fold" data-fold="log" data-testid="log">
-      <summary>日志${state.logs.length ? ` <span class="count">${state.logs.length}</span>` : ''}</summary>
+    ${state.logs.length ? `<details class="fold" data-fold="log" data-testid="log">
+      <summary>日志 <span class="count">${state.logs.length}</span></summary>
       <div class="fold-body">
-        ${state.logs.length
-          ? `<ol class="log">${state.logs.map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ol>`
-          : '<p class="muted">执行操作后会在这里记录结果。</p>'}
+        <ol class="log">${state.logs.map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ol>
       </div>
-    </details>
+    </details>` : ''}
   </main>
 
   <script nonce="${nonce}">
@@ -129,12 +124,36 @@ export function renderManagerView(state: ManagerViewState, cspSource: string): s
         vscode.postMessage({ command: btn.dataset.command, backupPath: btn.dataset.backup });
       });
     });
+
+    window.addEventListener('message', event => {
+      const data = event.data;
+      if (!data || data.type !== 'progress') return;
+      const root = document.querySelector('[data-testid="manager"]');
+      const hero = document.querySelector('[data-testid="hero"]');
+      const title = document.getElementById('hero-title');
+      const note = document.querySelector('[data-testid="hero-note"]');
+      const bar = document.querySelector('[data-testid="progress"]');
+      const percent = document.querySelector('[data-testid="progress-percent"]');
+      if (root) root.setAttribute('aria-busy', data.busy ? 'true' : 'false');
+      if (hero && data.busy) hero.setAttribute('data-tone', 'busy');
+      if (title && data.title) title.textContent = data.title;
+      if (note) note.textContent = data.note || '';
+      if (bar) {
+        bar.setAttribute('aria-valuenow', String(data.percent));
+        const fill = bar.querySelector('span');
+        if (fill) fill.style.width = data.percent + '%';
+      }
+      if (percent) percent.textContent = data.percent + '%';
+      document.querySelectorAll('button').forEach(btn => { btn.disabled = Boolean(data.busy); });
+    });
+
+    vscode.postMessage({ command: 'ready' });
   </script>
 </body>
 </html>`;
 }
 
-function getPhase(state: ManagerViewState): Phase {
+export function getManagerPhase(state: ManagerViewState): Phase {
   if (state.progress) {
     return 'busy';
   }
@@ -149,20 +168,52 @@ function getPhase(state: ManagerViewState): Phase {
   }
 
   const states = [state.patch.state, state.nlsPatch.state];
-  if (states.every(item => item === 'applied')) {
-    return state.restartPending || state.runtimeState?.state === 'dirty' ? 'needs-restart' : 'applied';
+  const canApply = states.some(item => item === 'not-applied' || item === 'partial');
+  const sawTranslation = states.some(item => item === 'applied' || item === 'partial');
+  if (state.restartPending || (state.runtimeState?.state === 'dirty' && sawTranslation)) {
+    return 'needs-restart';
   }
-  if (states.some(item => item === 'partial' || item === 'applied')) {
-    return 'partial';
+  if (states.every(item => item === 'unknown')) {
+    return 'unsupported';
+  }
+  if (canApply) {
+    return sawTranslation ? 'partial' : 'ready';
+  }
+  if (states.every(item => item === 'applied')) {
+    return 'applied';
+  }
+  if (states.some(item => item === 'applied')) {
+    return 'gap';
   }
   return 'ready';
 }
 
+export type ManagerPaint = 'render' | 'message' | 'defer';
+
+export function chooseManagerPaint(renderedPhase: string | undefined, nextPhase: string, webviewReady: boolean): ManagerPaint {
+  if (renderedPhase !== nextPhase) {
+    return 'render';
+  }
+  if (!webviewReady) {
+    return 'defer';
+  }
+  return 'message';
+}
+
+export function progressViewModel(progress: ProgressUpdate & { readonly operation: string }): { readonly title: string; readonly note: string; readonly percent: number } {
+  return {
+    title: progress.operation,
+    note: progress.message.split('：').pop() ?? '',
+    percent: progress.percent
+  };
+}
+
 function getHero(phase: Phase, state: ManagerViewState): Hero {
   switch (phase) {
-    case 'busy':
-      // 进度消息带有逐级拼接的前缀（如「自动识别：加载安装数据：…」），只显示最后一级。
-      return { tone: 'busy', title: state.progress?.operation ?? '处理中', note: state.progress?.message.split('：').pop() };
+    case 'busy': {
+      const progress = state.progress ? progressViewModel(state.progress) : undefined;
+      return { tone: 'busy', title: progress?.title ?? '处理中', note: progress?.note };
+    }
     case 'unlocated':
       return {
         tone: 'idle',
@@ -185,20 +236,34 @@ function getHero(phase: Phase, state: ManagerViewState): Hero {
         note: '原因见日志。',
         primary: { command: 'rescan', label: '重新扫描' }
       };
+    case 'unsupported':
+      return { tone: 'warn', title: '规则对不上这个版本', primary: { command: 'rescan', label: '重新扫描' } };
     case 'ready':
       return { tone: 'idle', title: '尚未汉化', primary: { command: 'applyPatch', label: '应用汉化' } };
     case 'partial':
+      return { tone: 'warn', title: '部分汉化', primary: { command: 'applyPatch', label: '重新应用' } };
+    case 'needs-restart':
       return {
         tone: 'warn',
-        title: '部分汉化',
-        note: 'Cursor 更新后常见，重新应用即可。',
-        primary: { command: 'applyPatch', label: '重新应用' }
+        title: '重启后生效',
+        primary: { command: 'restartCursor', label: '重启 Cursor' },
+        secondary: applyAction(state)
       };
-    case 'needs-restart':
-      return { tone: 'warn', title: '重启 Cursor 后生效', primary: { command: 'restartCursor', label: '重启 Cursor' } };
+    case 'gap':
+      return { tone: 'warn', title: '有一项没有匹配', secondary: { command: 'restartCursor', label: '重启 Cursor' } };
     case 'applied':
       return { tone: 'ok', title: '已汉化', secondary: { command: 'restartCursor', label: '重启 Cursor' } };
   }
+}
+
+function applyAction(state: ManagerViewState): Action | undefined {
+  const states = [state.patch?.state, state.nlsPatch?.state];
+  if (!states.some(item => item === 'not-applied' || item === 'partial')) {
+    return undefined;
+  }
+
+  const label = states.some(item => item === 'partial' || item === 'applied') ? '重新应用' : '应用汉化';
+  return { command: 'applyPatch', label };
 }
 
 function renderTargets(state: ManagerViewState): string {
@@ -225,12 +290,12 @@ function renderCacheTarget(runtime: RuntimeStateScanResult | undefined): string 
     clean: '无残留',
     cleaned: '已清理',
     dirty: '有英文残留',
-    'cursor-running': 'Cursor 运行中',
+    'cursor-running': '未清理',
     failed: '读取失败'
   };
   const tone: Tone = !runtime ? 'idle'
-    : runtime.state === 'dirty' || runtime.state === 'failed' ? 'warn'
-      : runtime.state === 'cursor-running' ? 'idle' : 'ok';
+    : runtime.state === 'dirty' || runtime.state === 'failed' || runtime.state === 'cursor-running' ? 'warn'
+      : 'ok';
   const detail = runtime ? `${runtime.message}\n${runtime.filePath}` : undefined;
   return `<li class="target" data-testid="target-cache" data-state="${runtime?.state ?? 'unscanned'}"${detail ? ` title="${escapeHtml(detail)}"` : ''}>
     <span class="target-name">界面缓存</span>
@@ -279,10 +344,10 @@ function renderProblems(problems: readonly string[]): string {
 }
 
 function renderProgress(percent: number): string {
-  return `<div class="progress" role="progressbar" aria-label="进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+  return `<div class="progress" data-testid="progress" role="progressbar" aria-label="进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
     <span style="width: ${percent}%"></span>
   </div>
-  <span class="percent">${percent}%</span>`;
+  <span class="percent" data-testid="progress-percent">${percent}%</span>`;
 }
 
 function renderButton(action: Action, variant: 'primary' | 'secondary' | 'ghost' | 'danger', disabled: string): string {
@@ -327,11 +392,10 @@ const styles = `
   }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 32px 16px 48px; color: var(--fg); background: var(--bg); font-family: var(--vscode-font-family); font-size: 13px; line-height: 1.5; }
-  h1, h2, h3, p, ul, ol { margin: 0; padding: 0; }
+  h2, h3, p, ul, ol { margin: 0; padding: 0; }
   ul, ol { list-style: none; }
   .shell { max-width: 640px; margin: 0 auto; display: grid; gap: 20px; }
-  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-  h1 { font-size: 13px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; }
+  .top { display: flex; justify-content: flex-end; }
   .chip { font-family: var(--vscode-editor-font-family); font-size: 11px; color: var(--muted); }
   .label { font-size: 11px; font-weight: 600; color: var(--muted); }
   .muted { color: var(--muted); }

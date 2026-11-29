@@ -4,6 +4,7 @@ node_modules/
 
 # Build outputs
 out/
+out-test/
 *.tsbuildinfo
 artifacts/
 
